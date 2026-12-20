@@ -60,6 +60,88 @@ PRODUCTS: dict[str, str] = {
 }
 _ASSET_BY_PRODUCT = {v: k for k, v in PRODUCTS.items()}
 
+
+# -- BRTI constituent venues -------------------------------------------------
+# CF Benchmarks builds BRTI from several constituent exchanges. One venue is a
+# noisy proxy (its own spread, its own lag); the median of four keyless public
+# feeds tracks the index far closer and survives any one feed dropping. Each
+# adapter turns one decoded message into [(asset, price)].
+
+def _parse_coinbase(m) -> list:
+    if not isinstance(m, dict) or m.get("channel") != "ticker":
+        return []
+    out = []
+    for ev in m.get("events") or []:
+        for tk in (ev or {}).get("tickers") or []:
+            asset = _ASSET_BY_PRODUCT.get((tk or {}).get("product_id") or "")
+            if asset:
+                out.append((asset, tk.get("price")))
+    return out
+
+
+def _parse_kraken(m) -> list:
+    if not isinstance(m, dict) or m.get("channel") != "ticker":
+        return []
+    out = []
+    for d in m.get("data") or []:
+        if not isinstance(d, dict):
+            continue
+        asset = str(d.get("symbol") or "").split("/")[0]
+        try:
+            px = (float(d["bid"]) + float(d["ask"])) / 2
+        except (KeyError, TypeError, ValueError):
+            px = d.get("last")
+        out.append((asset, px))
+    return out
+
+
+def _parse_bitstamp(m) -> list:
+    if not isinstance(m, dict) or m.get("event") != "trade":
+        return []
+    ch = str(m.get("channel") or "")
+    if not ch.startswith("live_trades_") or not ch.endswith("usd"):
+        return []
+    return [(ch[len("live_trades_"):-3].upper(), (m.get("data") or {}).get("price"))]
+
+
+def _parse_gemini(m) -> list:
+    if not isinstance(m, dict) or m.get("type") != "update":
+        return []
+    return [(str(e.get("symbol"))[:-3], e.get("price"))
+            for e in m.get("events") or []
+            if isinstance(e, dict) and e.get("type") == "trade"
+            and str(e.get("symbol") or "").endswith("USD")]
+
+
+_ASSETS = sorted(PRODUCTS)
+VENUES: dict = {
+    "coinbase": {"url": _URL, "parse": _parse_coinbase, "subs": [
+        {"type": "subscribe", "channel": "heartbeats"},
+        {"type": "subscribe", "channel": "ticker", "product_ids": sorted(PRODUCTS.values())}]},
+    "kraken": {"url": "wss://ws.kraken.com/v2", "parse": _parse_kraken, "subs": [
+        {"method": "subscribe", "params": {"channel": "ticker",
+                                           "symbol": [f"{a}/USD" for a in _ASSETS]}}]},
+    "bitstamp": {"url": "wss://ws.bitstamp.net", "parse": _parse_bitstamp, "subs": [
+        {"event": "bts:subscribe", "data": {"channel": f"live_trades_{a.lower()}usd"}}
+        for a in _ASSETS]},
+    "gemini": {"url": "wss://api.gemini.com/v1/multimarketdata?symbols="
+                      + ",".join(f"{a}USD" for a in _ASSETS)
+                      + "&trades=true&bids=false&offers=false&heartbeat=true",
+               "parse": _parse_gemini, "subs": []},
+}
+_ENABLED_VENUES = [v.strip() for v in (os.environ.get("KRYPT_SPOT_VENUES")
+                                       or ",".join(VENUES)).split(",")
+                   if v.strip() in VENUES]
+
+
+def composite(quotes) -> Optional[float]:
+    """Median of the fresh venue prices (mean of the middle two when even)."""
+    q = sorted(x for x in quotes if x and x > 0)
+    if not q:
+        return None
+    n = len(q)
+    return q[n // 2] if n % 2 else (q[n // 2 - 1] + q[n // 2]) / 2
+
 _FRESH_SEC = 10.0
 _SILENT_TIMEOUT_SEC = 30.0
 _RECONNECT_MAX_SEC = 60.0
@@ -71,9 +153,11 @@ class _Client:
     def __init__(self) -> None:
         self.connected: bool = False
         self._stop: bool = False
-        self._task: Optional[asyncio.Task] = None
+        self._tasks: dict = {}
+        self._wss: dict = {}
+        self.venue_px: dict = {v: {} for v in VENUES}
+        self.venue_connected: dict = {v: False for v in VENUES}
         self._sampler_task: Optional[asyncio.Task] = None
-        self._ws = None
         self.last_msg_t: float = 0.0
         self.prices: dict[str, tuple[float, float]] = {}
         self.samples: dict[str, deque] = {
@@ -88,105 +172,126 @@ class _Client:
             return
         self._stop = False
         loop = asyncio.get_event_loop()
-        if self._task is None or self._task.done():
-            self._task = loop.create_task(self._run(), name="spot_ws")
-            logger.info("spot_ws: starting (coinbase)")
+        for v in _ENABLED_VENUES:
+            t = self._tasks.get(v)
+            if t is None or t.done():
+                self._tasks[v] = loop.create_task(self._run(v), name=f"spot_ws_{v}")
+        logger.info(f"spot_ws: starting ({', '.join(_ENABLED_VENUES)})")
         if self._sampler_task is None or self._sampler_task.done():
             self._sampler_task = loop.create_task(self._sampler(), name="spot_ws_sampler")
 
     async def stop(self) -> None:
         self._stop = True
-        ws = self._ws
-        self._ws = None
-        if ws is not None:
+        for ws in list(self._wss.values()):
             try:
                 await ws.close()
             except Exception:
                 pass
-        for t in (self._task, self._sampler_task):
+        self._wss.clear()
+        for t in (*self._tasks.values(), self._sampler_task):
             if t is not None:
                 t.cancel()
                 try:
                     await t
                 except (asyncio.CancelledError, Exception):
                     pass
-        self._task = None
+        self._tasks.clear()
         self._sampler_task = None
+        self.venue_connected = {v: False for v in VENUES}
         self.connected = False
 
     def is_running(self) -> bool:
-        return self._task is not None and not self._task.done()
+        return any(not t.done() for t in self._tasks.values())
 
 
-    async def _run(self) -> None:
+    def _set_connected(self, venue: str, up: bool) -> None:
+        self.venue_connected[venue] = up
+        self.connected = any(self.venue_connected.values())
+
+    async def _run(self, venue: str) -> None:
         attempt = 0
         while not self._stop:
             try:
-                await self._connect_once()
+                await self._connect_once(venue)
                 attempt = 0
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                if self._stop:
+                    return
                 attempt += 1
                 backoff = min(2.0 ** attempt, _RECONNECT_MAX_SEC)
                 backoff *= random.uniform(0.75, 1.25)
                 logger.warning(
-                    f"spot_ws: disconnected ({type(e).__name__}: {e}); "
+                    f"spot_ws[{venue}]: disconnected ({type(e).__name__}: {e}); "
                     f"reconnect in {backoff:.0f}s"
                 )
-                self.connected = False
+                self._set_connected(venue, False)
                 try:
                     await asyncio.sleep(backoff)
                 except asyncio.CancelledError:
                     raise
 
-    async def _connect_once(self) -> None:
+    async def _connect_once(self, venue: str) -> None:
+        spec = VENUES[venue]
         kwargs = dict(ping_interval=10, ping_timeout=10, close_timeout=5,
                       max_size=2 ** 22, ssl=ws_ssl.client_context())
-        async with websockets.connect(_URL, **kwargs) as ws:
-            self._ws = ws
-            self.connected = True
-            self.last_msg_t = time.time()
-            await ws.send(json.dumps({
-                "type": "subscribe", "channel": "heartbeats",
-            }))
-            await ws.send(json.dumps({
-                "type": "subscribe", "channel": "ticker",
-                "product_ids": sorted(PRODUCTS.values()),
-            }))
-            logger.info(f"spot_ws: connected → {_URL}")
+        async with websockets.connect(spec["url"], **kwargs) as ws:
+            self._wss[venue] = ws
+            self._set_connected(venue, True)
+            last = time.time()
+            for sub in spec["subs"]:
+                await ws.send(json.dumps(sub))
+            logger.info(f"spot_ws[{venue}]: connected")
             while not self._stop:
                 try:
                     raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
                 except asyncio.TimeoutError:
-                    if time.time() - self.last_msg_t > _SILENT_TIMEOUT_SEC:
-                        logger.warning("spot_ws: silent link — forcing reconnect")
+                    if time.time() - last > _SILENT_TIMEOUT_SEC:
+                        logger.warning(f"spot_ws[{venue}]: silent link, forcing reconnect")
                         return
                     continue
-                self.last_msg_t = time.time()
+                last = self.last_msg_t = time.time()
                 try:
-                    self.handle_message(json.loads(raw))
+                    self.handle_venue(venue, json.loads(raw))
                 except Exception as e:
-                    logger.debug(f"spot_ws: handle error: {e}")
-        self.connected = False
-        self._ws = None
+                    logger.debug(f"spot_ws[{venue}]: handle error: {e}")
+        self._set_connected(venue, False)
+        self._wss.pop(venue, None)
 
 
-    def handle_message(self, m: dict) -> None:
-        if not isinstance(m, dict) or m.get("channel") != "ticker":
+    def handle_message(self, m) -> None:
+        """One Coinbase message (kept for callers and tests that feed one venue)."""
+        self.handle_venue("coinbase", m)
+
+    def handle_venue(self, venue: str, m, now: Optional[float] = None) -> None:
+        now = time.time() if now is None else now
+        try:
+            pairs = VENUES[venue]["parse"](m)
+        except Exception:
             return
-        now = time.time()
-        for ev in m.get("events") or []:
-            for tk in (ev or {}).get("tickers") or []:
-                asset = _ASSET_BY_PRODUCT.get((tk or {}).get("product_id") or "")
-                if not asset:
-                    continue
-                try:
-                    px = float(tk.get("price"))
-                except (TypeError, ValueError):
-                    continue
-                if px > 0:
-                    self.prices[asset] = (now, px)
+        for asset, px in pairs:
+            if asset not in PRODUCTS:
+                continue
+            try:
+                px = float(px)
+            except (TypeError, ValueError):
+                continue
+            if px > 0:
+                self.venue_px[venue][asset] = (now, px)
+                self._recompose(asset, now)
+
+    def _recompose(self, asset: str, now: float) -> None:
+        fresh = [q[asset][1] for q in self.venue_px.values()
+                 if asset in q and now - q[asset][0] <= _FRESH_SEC]
+        c = composite(fresh)
+        if c is not None:
+            self.prices[asset] = (now, c)
+
+    def venues_live(self, asset: str, now: Optional[float] = None) -> int:
+        now = time.time() if now is None else now
+        return sum(1 for q in self.venue_px.values()
+                   if asset in q and now - q[asset][0] <= _FRESH_SEC)
 
 
     def _sample_once(self, now: Optional[float] = None) -> None:
@@ -261,6 +366,8 @@ class _Client:
             "enabled": not _DISABLED and _WS_IMPORT_OK,
             "connected": self.connected,
             "assets": sorted(self.fresh_spots()),
+            "venues": {v: self.venue_connected.get(v, False) for v in _ENABLED_VENUES},
+            "venuesLive": {a: self.venues_live(a) for a in PRODUCTS},
             "lastMsgAgeSec": round(max(0.0, time.time() - self.last_msg_t), 1)
             if self.connected else None,
         }

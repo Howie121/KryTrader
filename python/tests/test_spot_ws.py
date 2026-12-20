@@ -183,3 +183,37 @@ def test_fetch_spots_pure_rest_when_ws_cold(monkeypatch):
     spots, source = run_async(_run())
     assert spots == {"BTC": 64900.0}
     assert source == "cryptocompare"
+
+
+# -- four-venue composite --------------------------------------------------
+
+def test_each_venue_parser_reads_its_own_format():
+    assert spot_ws._parse_kraken({"channel": "ticker", "data": [
+        {"symbol": "BTC/USD", "bid": 100.0, "ask": 102.0, "last": 99.0}]}) == [("BTC", 101.0)]
+    assert spot_ws._parse_bitstamp({"event": "trade", "channel": "live_trades_solusd",
+                                    "data": {"price": 150.5}}) == [("SOL", 150.5)]
+    assert spot_ws._parse_gemini({"type": "update", "events": [
+        {"type": "trade", "symbol": "ETHUSD", "price": "3000.1"},
+        {"type": "change", "symbol": "ETHUSD", "price": "1"}]}) == [("ETH", "3000.1")]
+    assert spot_ws._parse_kraken({"method": "subscribe"}) == []
+    assert spot_ws._parse_bitstamp({"event": "bts:subscription_succeeded"}) == []
+
+
+def test_composite_is_the_median():
+    assert spot_ws.composite([1.0, 100.0, 2.0]) == 2.0
+    assert spot_ws.composite([1.0, 3.0]) == 2.0
+    assert spot_ws.composite([None, 0, -1]) is None
+
+
+def test_prices_follow_the_median_of_fresh_venues_and_drop_stale_ones():
+    c = _fresh_client()
+    now = time.time()
+    c.handle_venue("kraken", {"channel": "ticker", "data": [
+        {"symbol": "BTC/USD", "bid": 100.0, "ask": 100.0}]}, now=now - 60)          # stale
+    c.handle_venue("bitstamp", {"event": "trade", "channel": "live_trades_btcusd",
+                                "data": {"price": 200.0}}, now=now)
+    c.handle_venue("gemini", {"type": "update", "events": [
+        {"type": "trade", "symbol": "BTCUSD", "price": "202"}]}, now=now)
+    c.handle_venue("coinbase", _ticker_msg("BTC-USD", 9999.0), now=now)            # outlier
+    assert c.prices["BTC"][1] == 202.0
+    assert c.venues_live("BTC", now) == 3
