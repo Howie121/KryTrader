@@ -31,6 +31,7 @@
     "py:test": "node scripts/test-python.mjs",
     "py:backtest": "node scripts/backtest.mjs",
     "py:backtest15m": "node scripts/backtest.mjs --c15",
+    "py:maker15m": "node scripts/maker-backtest.mjs",
     "py:backfill": "node scripts/backfill.mjs",
     "py:turbine": "node scripts/turbine.mjs",
     "gen:referrals": "node scripts/referrals.mjs",

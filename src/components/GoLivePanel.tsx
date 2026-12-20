@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle, ArrowRight, CheckCircle2, CircleDot, KeyRound, Loader2, ShieldCheck, X, XCircle,
 } from 'lucide-react';
-import type { AgentPaperSummary, ForecastScoreboard, PaperBook } from '@shared/market';
+import type { AgentPaperRecord, AgentPaperSummary, ForecastScoreboard, PaperBook } from '@shared/market';
 import type { TraderConfig } from '@shared/types';
 import type { PageId } from '../App';
 import { ConfirmDialog, DialogShell, NumberInput, Switch } from './common';
@@ -202,6 +202,7 @@ export function GoLivePanel({
                               {' '}· paper {fmtUsd(r.paperPnlUsd, { sign: true })}
                             </span>
                             <span className={cls('block text-[11px]', TONE[r.tone])}>{r.headline}</span>
+                            <PaperRecordLine rec={paperByAgent?.[a.id]?.record} />
                           </span>
                         </label>
                       );
@@ -445,6 +446,23 @@ function RecordBlock({
         </label>
       )}
     </div>
+  );
+}
+
+/** Money made per closed event with its 95% range: the question skill
+ *  scores don't answer. Hidden for backends that don't send it. */
+export function PaperRecordLine({ rec }: { rec?: AgentPaperRecord }) {
+  if (!rec) return null;
+  const ci = rec.ci95PerEventUsd;
+  const tone = rec.closedEvents < 30 || !ci ? 'text-krypt-dim'
+    : ci[0] > 0 ? 'text-krypt-win' : ci[1] < 0 ? 'text-krypt-loss' : 'text-krypt-warn';
+  return (
+    <span className={cls('block text-[11px]', tone)} data-qa="golive-paper-record">
+      paper record: {rec.closedEvents} closed events
+      {rec.closedEvents > 0 && <> · {fmtUsd(rec.meanPerEventUsd, { sign: true })}/event</>}
+      {ci && <> (95% {fmtUsd(ci[0], { sign: true })} to {fmtUsd(ci[1], { sign: true })})</>}
+      {' '}· {rec.verdict}
+    </span>
   );
 }
 

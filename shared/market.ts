@@ -894,6 +894,20 @@ export interface AgentPaperSummary {
   unrealizedUsd: number | null;
   openPositions: number;
   fills: number;
+  /** Per closed event, fees in (paper_book._record). Absent from older backends. */
+  record?: AgentPaperRecord;
+}
+
+export interface AgentPaperRecord {
+  closedEvents: number;
+  openEvents: number;
+  pnlUsd: number;
+  feesUsd: number;
+  meanPerEventUsd: number;
+  /** 95% CI on the mean per event; null under two closed events. */
+  ci95PerEventUsd: [number, number] | null;
+  verdict: string;
+  byEntryCents: { fromCents: number; toCents: number; n: number; wins: number; pnlUsd: number; outlayUsd: number }[];
 }
 
 export interface PaperBook {
