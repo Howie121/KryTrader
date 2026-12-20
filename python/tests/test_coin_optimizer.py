@@ -37,3 +37,19 @@ def test_agg_per_contract_and_winrate():
 def test_agg_empty():
     a = co._agg([])
     assert a["n"] == 0 and a["winRate"] is None and a["netCents"] == 0.0
+
+
+def test_luck_check_flags_a_sweep_that_only_matches_chance():
+    aggs = [{"n": 50, "t": 2.5}] * 3 + [{"n": 50, "t": 0.1}] * 97 + [{"n": 5, "t": 9.0}]
+    lc = co._luck_check(aggs, 30)
+    assert lc["eligible"] == 100 and lc["significant"] == 3 and lc["expectedByChance"] == 2.5
+    assert lc["beatsChance"] is False
+    assert co._luck_check([{"n": 50, "t": 3.0}] * 40 + [{"n": 50, "t": 0.0}] * 60, 30)["beatsChance"]
+
+
+def test_holdout_verdict():
+    assert co._holdout_verdict(None) == "TOO FEW"
+    assert co._holdout_verdict({"n": 10, "t": 5.0}) == "TOO FEW"
+    assert co._holdout_verdict({"n": 80, "t": 2.4}) == "PASS"
+    assert co._holdout_verdict({"n": 80, "t": 0.9}) == "UNPROVEN"
+    assert co._holdout_verdict({"n": 80, "t": -1.0}) == "FAIL"

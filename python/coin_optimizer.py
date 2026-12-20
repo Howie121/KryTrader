@@ -61,6 +61,26 @@ def _agg(trades: list[dict]) -> dict:
             "pnlUsd": round(pnl, 4)}
 
 
+def _luck_check(train_aggs: list[dict], min_n: int) -> dict:
+    """How many swept strategies look significant on train vs. how many would
+    by chance alone (one-sided 2.5% each). A sweep of 900 candidates throws up
+    ~22 'winners' even when none has an edge."""
+    eligible = [a for a in train_aggs if a["n"] >= min_n and a["t"] is not None]
+    sig = sum(1 for a in eligible if a["t"] > 1.96)
+    expected = round(0.025 * len(eligible), 1)
+    return {"eligible": len(eligible), "significant": sig, "expectedByChance": expected,
+            "beatsChance": sig > 2 * expected + 2}
+
+
+def _holdout_verdict(a: Optional[dict]) -> str:
+    """PASS / FAIL / TOO FEW for the assembled schedule on held-out data."""
+    if not a or a["n"] < 30 or a["t"] is None:
+        return "TOO FEW"
+    if a["t"] > 1.96:
+        return "PASS"
+    return "FAIL" if a["t"] < 0 else "UNPROVEN"
+
+
 def optimize(coin: str, *, strategies: Optional[list[dict]] = None,
              granularity_h: int = 4, since_days: int = 30,
              min_trades: int = 12, min_trades_coin: int = 30,
@@ -139,14 +159,21 @@ def optimize(coin: str, *, strategies: Optional[list[dict]] = None,
         b = (row["start"], row["end"])
         assembled += [t for t in pool if _bucket_of(_hour_of(t.get("at")) if _hour_of(t.get("at")) is not None else -1, buckets) == b]
     assembled_stats = _agg(assembled)
+    luck = _luck_check([_agg(s["train"]) for s in swept], min_trades_coin)
+    verdict = _holdout_verdict(assembled_stats) if cutoff else "NO HOLDOUT"
+    caveat = ("Winners elected on train, scored on a held-out recent split." if cutoff
+              else "No holdout (need >=8 days) — results are in-sample; treat as anecdote.")
+    caveat += (f" Luck check: {luck['significant']} of {luck['eligible']} strategies look significant on "
+               f"train; about {luck['expectedByChance']:g} would by chance alone"
+               f"{'' if luck['beatsChance'] else ', so the winners may be luck'}. Holdout: {verdict}.")
 
     return {
         "coin": coin, "granularityH": granularity_h, "sinceDays": since_days,
         "holdoutDays": holdout_days, "strategiesSwept": len(swept),
         "schedule": schedule, "coinWinner": coin_winner,
         "assembled": assembled_stats,
-        "caveat": ("Winners elected on train, scored on a held-out recent split." if cutoff
-                   else "No holdout (need >=8 days) — results are in-sample; treat as anecdote."),
+        "luckCheck": luck, "holdoutVerdict": verdict,
+        "caveat": caveat,
     }
 
 
