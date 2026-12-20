@@ -540,7 +540,14 @@ CREATE TABLE IF NOT EXISTS paper_orders (
     -- visible liquidity must not fill the order twice: only depth beyond this
     -- is new (see paper_exchange._apply_fill).
     seen_cross_qty INTEGER NOT NULL DEFAULT 0,
-    note TEXT DEFAULT ''
+    note TEXT DEFAULT '',
+    -- Newest public print already applied to this order (ISO time): the tape
+    -- fills a resting order only from prints after this (paper_exchange).
+    prints_seen_ts TEXT DEFAULT NULL,
+    -- Resting (maker) fills, kept apart from fill_cost_usd/fees_usd (taker)
+    -- so the order view reports them the way Kalshi does.
+    maker_fill_cost_usd REAL NOT NULL DEFAULT 0,
+    maker_fees_usd REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_paper_orders_status ON paper_orders(status, ticker);
 
@@ -737,6 +744,9 @@ def init_db() -> None:
             "ALTER TABLE paper_fills ADD COLUMN agent_id TEXT DEFAULT 'default'",
             "ALTER TABLE paper_fills ADD COLUMN order_id TEXT DEFAULT NULL",
             "ALTER TABLE ai_forecasts ADD COLUMN agent_id TEXT DEFAULT NULL",
+            "ALTER TABLE paper_orders ADD COLUMN prints_seen_ts TEXT DEFAULT NULL",
+            "ALTER TABLE paper_orders ADD COLUMN maker_fill_cost_usd REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE paper_orders ADD COLUMN maker_fees_usd REAL NOT NULL DEFAULT 0",
         ]:
             try:
                 conn.execute(migration)

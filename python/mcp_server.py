@@ -1278,6 +1278,9 @@ async def t_scoreboard(_args: dict, ctx: dict) -> dict:
     aid = str(ctx.get("agent") or DEFAULT_AGENT)
     out["you"] = next((r for r in sb.get("byAgent") or [] if r["agentId"] == aid), None)
     out["recent"] = [r for r in out["recent"] if r.get("agentId") in (aid, None)]
+    # Forecast skill and money made are different questions: this is the
+    # second, per closed event, fees in, with its uncertainty.
+    out["yourPaperRecord"] = await asyncio.to_thread(paper_book.agent_record, aid)
     return out
 
 

@@ -402,7 +402,111 @@ def agent_summary(agent_id: str, marks: Optional[dict] = None) -> dict:
         "unrealizedUsd": round(unreal, 2) if unreal is not None else None,
         "openPositions": n_open,
         "fills": sum(1 for r in rows if r["kind"] in ("buy", "sell")),
+        "record": _record(rows),
     }
+
+
+# ---- honest record ---------------------------------------------------------
+# "Is this agent making money?" answered with fees in and uncertainty shown.
+# The unit is the EVENT (KXNBA-25DEC19LALBOS, not each market in it): both
+# sides of one game, or five strikes of one CPI print, are one outcome, so
+# counting them apart would fake a tight interval.
+
+RECORD_MIN_EVENTS = 30
+_ENTRY_BUCKETS = ((0, 20), (20, 50), (50, 80), (80, 90), (90, 101))
+
+
+def _event_of(ticker: str) -> str:
+    return ticker.rsplit("-", 1)[0] if "-" in ticker else ticker
+
+
+_T975_TABLE = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+               2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+               2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042)
+
+
+def t975(df: int) -> float:
+    """Two-sided 95% Student-t critical value: the table up to df=30, then a
+    Cornish-Fisher expansion (within 0.001 there), so no scipy in the bundle."""
+    if df <= len(_T975_TABLE):
+        return _T975_TABLE[max(1, df) - 1]
+    z = 1.959964
+    return (z + (z ** 3 + z) / (4 * df)
+            + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+            + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * df ** 3))
+
+
+def _record(rows: list[dict]) -> dict:
+    """Realised P&L per CLOSED event (every position in it flat or settled),
+    net of fees, with a 95% CI on the mean and a verdict that refuses to read
+    anything into fewer than RECORD_MIN_EVENTS events. Average-cost, like
+    _replay. Buckets group closes by entry cost per contract (fees in)."""
+    pos: dict[tuple[str, str], list] = {}            # (ticker, side) -> [contracts, cost]
+    ev_pnl: dict[str, float] = {}
+    ev_fees: dict[str, float] = {}
+    buckets = {b: {"n": 0, "wins": 0, "pnlUsd": 0.0, "outlayUsd": 0.0} for b in _ENTRY_BUCKETS}
+    for r in rows:
+        t, ev = r["ticker"], _event_of(r["ticker"])
+        p = pos.setdefault((t, r["side"]), [0, 0.0])
+        n = int(r["contracts"])
+        ev_fees[ev] = ev_fees.get(ev, 0.0) + float(r.get("fee_usd") or 0.0)
+        if r["kind"] == "buy":
+            p[0] += n
+            p[1] -= float(r["cash_delta_usd"])
+            continue
+        if p[0] <= 0:
+            continue
+        n = min(n, p[0])
+        avg = p[1] / p[0]
+        pnl = float(r["cash_delta_usd"]) - avg * n
+        ev_pnl[ev] = ev_pnl.get(ev, 0.0) + pnl
+        p[0] -= n
+        p[1] -= avg * n
+        entry_c = avg * 100.0
+        for lo, hi in _ENTRY_BUCKETS:
+            if lo <= entry_c < hi:
+                b = buckets[(lo, hi)]
+                b["n"] += 1
+                b["wins"] += pnl > 0
+                b["pnlUsd"] += pnl
+                b["outlayUsd"] += avg * n
+                break
+    open_events = {_event_of(t) for (t, _s), p in pos.items() if p[0] > 0}
+    vals = [v for e, v in ev_pnl.items() if e not in open_events]
+    n_ev = len(vals)
+    mean = sum(vals) / n_ev if n_ev else 0.0
+    ci = None
+    if n_ev > 1:
+        sd = (sum((v - mean) ** 2 for v in vals) / (n_ev - 1)) ** 0.5
+        h = t975(n_ev - 1) * sd / n_ev ** 0.5
+        ci = [round(mean - h, 4), round(mean + h, 4)]
+    if n_ev < RECORD_MIN_EVENTS:
+        verdict = (f"too few: {n_ev} closed events; read nothing into it "
+                   f"before {RECORD_MIN_EVENTS}")
+    elif ci[0] > 0:
+        verdict = "profitable so far (CI above zero); still not proof of future profit"
+    elif ci[1] < 0:
+        verdict = "losing (CI below zero)"
+    else:
+        verdict = "can't tell yet (CI spans zero)"
+    return {
+        "closedEvents": n_ev,
+        "openEvents": len(open_events),
+        "pnlUsd": round(sum(vals), 2),
+        "feesUsd": round(sum(f for e, f in ev_fees.items() if e not in open_events), 2),
+        "meanPerEventUsd": round(mean, 4),
+        "ci95PerEventUsd": ci,
+        "verdict": verdict,
+        "byEntryCents": [{"fromCents": lo, "toCents": min(hi, 100), **{
+            k: (round(v, 2) if isinstance(v, float) else v) for k, v in b.items()}}
+            for (lo, hi), b in buckets.items() if b["n"]],
+    }
+
+
+def agent_record(agent_id: str) -> dict:
+    """One agent's honest record (see _record)."""
+    with db.get_db() as conn:
+        return _record(_rows(conn, agent_id))
 
 
 def agent_ids() -> list[str]:

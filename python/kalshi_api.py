@@ -422,6 +422,28 @@ async def fetch_trades_for_market(ticker: str, limit: int = 100) -> list | None:
     return data.get("trades", []) or []
 
 
+async def fetch_trades_window(ticker: str, min_ts: int, max_ts: int,
+                              max_pages: int = 20) -> list | None:
+    """Every public print for ONE market in [min_ts, max_ts] (epoch seconds),
+    following the cursor. None when any page failed, or when the window holds
+    more than `max_pages` pages: a partial tape would undercount fills, and
+    undercounting must look like "could not ask", never like a quiet market."""
+    out: list = []
+    cursor = ""
+    for _ in range(max(1, int(max_pages))):
+        params = {"ticker": ticker, "min_ts": int(min_ts), "max_ts": int(max_ts), "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        data = await _pub_get(f"{PUBLIC_BASE}/markets/trades", params=params)
+        if not isinstance(data, dict):
+            return None
+        out.extend(data.get("trades") or [])
+        cursor = data.get("cursor") or ""
+        if not cursor or not data.get("trades"):
+            return out
+    return None
+
+
 async def fetch_events(
     status: str = "open", limit: int = 200, cursor: str = "",
     with_nested_markets: bool = False,

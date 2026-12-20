@@ -74,12 +74,14 @@ def no_signing(monkeypatch):
 def public_book(monkeypatch):
     """Kalshi's PUBLIC order book (unsigned), scripted. YES bids at 58c and
     NO bids at 40c — i.e. YES is offered at 60c — 100 deep each."""
-    state = {"book": {"yes": [[58, 100]], "no": [[40, 100]]}, "urls": []}
+    state = {"book": {"yes": [[58, 100]], "no": [[40, 100]]}, "urls": [], "trades": None}
 
     async def _pub_get(url, params=None):
         state["urls"].append(url)
         if url.endswith("/orderbook"):
             return {"orderbook": state["book"]}
+        if url.endswith("/markets/trades") and state["trades"] is not None:
+            return {"trades": state["trades"]}
         return None
 
     monkeypatch.setattr(kalshi_api, "_pub_get", _pub_get)
@@ -319,11 +321,65 @@ def test_a_limit_that_crosses_nothing_rests_and_fills_when_the_book_crosses(pape
     run(paper_exchange.sweep())
     o = run(paper_exchange.get_order(o["order_id"]))["order"]
     assert o["fill_count_fp"] == "4.00" and o["status"] == "resting"
-    assert float(o["taker_fill_cost_dollars"]) == pytest.approx(4 * 0.55)
+    # A resting fill is a maker fill: it pays the maker fee, not the taker fee.
+    assert float(o["maker_fill_cost_dollars"]) == pytest.approx(4 * 0.55)
+    assert float(o["taker_fill_cost_dollars"]) == 0.0
+    assert float(o["maker_fees_dollars"]) == pytest.approx(0.02)   # ceil(0.0175*.55*.45*4)
+    assert float(o["taker_fees_dollars"]) == 0.0
     run(paper_exchange.cancel_order(o["order_id"]))
     with pytest.raises(kalshi_api.KalshiAPIError) as ei:
         run(paper_exchange.cancel_order(o["order_id"]))
     assert ei.value.status == 404
+
+
+def _print(secs_from_now, taker, yes_price, count):
+    from datetime import datetime, timedelta, timezone
+    t = datetime.now(timezone.utc) + timedelta(seconds=secs_from_now)
+    return {"created_time": t.isoformat().replace("+00:00", "Z"), "taker_side": taker,
+            "yes_price_dollars": f"{yes_price:.4f}", "count_fp": f"{count:.2f}"}
+
+
+def test_a_resting_order_fills_from_prints_that_trade_through_it_once(paper_db, no_signing, public_book):
+    o = run(paper_exchange.place_order(ticker="KXT-T", side="yes", action="buy",
+                                       count=10, price_cents=55, client_order_id="t1"))["order"]
+    assert o["status"] == "resting"
+    public_book["trades"] = [
+        _print(-30, "no", 0.50, 99),   # before the order existed: ignored
+        _print(5, "no", 0.55, 50),     # AT the limit: queue place unknown, ignored
+        _print(5, "yes", 0.50, 50),    # taker bought YES: trades with offers, not with us
+        _print(6, "no", 0.52, 6),      # sold YES through 55c: fills us
+    ]
+    run(paper_exchange.sweep())
+    o = run(paper_exchange.get_order(o["order_id"]))["order"]
+    assert o["fill_count_fp"] == "6.00" and o["status"] == "resting"
+    assert float(o["maker_fill_cost_dollars"]) == pytest.approx(6 * 0.55)
+    for _ in range(2):                 # the same prints never fill it again
+        run(paper_exchange.sweep())
+    assert run(paper_exchange.get_order(o["order_id"]))["order"]["fill_count_fp"] == "6.00"
+    public_book["trades"].append(_print(9, "no", 0.40, 50))
+    run(paper_exchange.sweep())
+    o = run(paper_exchange.get_order(o["order_id"]))["order"]
+    assert o["fill_count_fp"] == "10.00" and o["status"] == "executed"
+
+
+def test_an_unreadable_tape_fills_nothing(paper_db, no_signing, public_book):
+    o = run(paper_exchange.place_order(ticker="KXT-U", side="yes", action="buy",
+                                       count=5, price_cents=55, client_order_id="u1"))["order"]
+    public_book["trades"] = None
+    run(paper_exchange.sweep())
+    assert run(paper_exchange.get_order(o["order_id"]))["order"]["fill_count_fp"] == "0.00"
+
+
+@pytest.mark.parametrize("side,action,taker,yes,hit", [
+    ("yes", "buy", "no", 0.50, True),  ("yes", "buy", "no", 0.60, False),
+    ("no", "buy", "yes", 0.50, True),  ("no", "buy", "yes", 0.40, False),   # NO px 0.50 / 0.60 vs L 0.55
+    ("yes", "sell", "yes", 0.60, True), ("yes", "sell", "no", 0.60, False),
+    ("no", "sell", "no", 0.40, True),  ("no", "sell", "no", 0.50, False),
+])
+def test_print_through_qty_covers_all_four_order_kinds(side, action, taker, yes, hit):
+    o = {"side": side, "action": action, "limit_cents": 55,
+         "created_at": "2020-01-01T00:00:00", "prints_seen_ts": None}
+    assert paper_exchange.print_through_qty(o, [_print(0, taker, yes, 7)]) == (7 if hit else 0)
 
 
 def test_liquidity_already_taken_never_fills_the_same_order_twice(paper_db, no_signing, public_book):

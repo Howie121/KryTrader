@@ -50,6 +50,7 @@ logger = logging.getLogger("paper_exchange")
 
 ACCOUNT = paper_book.ACCOUNT_AGENT
 DEFAULT_BANKROLL_USD = 1000.0
+MAKER_FEE_COEFF = 0.0175
 _CLOSED_STATUSES = {"closed", "settled", "finalized", "determined"}
 
 _bankroll_usd: float = DEFAULT_BANKROLL_USD
@@ -220,9 +221,9 @@ def _order_json(o: dict) -> dict:
         "fill_count_fp": f"{filled:.2f}",
         "remaining_count_fp": f"{remaining:.2f}",
         "taker_fill_cost_dollars": f"{float(o['fill_cost_usd']):.4f}",
-        "maker_fill_cost_dollars": "0.0000",
+        "maker_fill_cost_dollars": f"{float(o.get('maker_fill_cost_usd') or 0):.4f}",
         "taker_fees_dollars": f"{float(o['fees_usd']):.4f}",
-        "maker_fees_dollars": "0.0000",
+        "maker_fees_dollars": f"{float(o.get('maker_fees_usd') or 0):.4f}",
         "created_time": _iso(o["created_at"]),
         "last_update_time": _iso(o["updated_at"]),
         "paper": True,
@@ -353,10 +354,32 @@ def _apply_fill(conn, o: dict, book: Optional[dict], *, resting: bool) -> int:
             sum(int(lv["contracts"]) for lv in book.get(ladder) or []
                 if float(lv["priceCents"]) == raw))
     parts = [(limit, n)] if resting else [(px, k) for px, _, k in taken]
+    return _book_fill(conn, o, parts, resting=resting,
+                      how="resting fill" if resting else "on entry")
+
+
+def _maker_fee_usd(price_cents: float, contracts: int) -> float:
+    """Kalshi's maker fee: 0.0175·p·(1−p) per contract, rounded UP per order.
+    Charged on every resting paper fill. Many markets carry no maker fee at
+    all, so this still errs against the strategy, but by far less than the
+    taker formula it replaces."""
+    import backtest as _bt
+    p = max(0.01, min(0.99, price_cents / 100.0))
+    return round(_bt.kalshi_fee_per_contract(p, fee_coeff=MAKER_FEE_COEFF,
+                                             contracts=max(1, contracts)) * contracts, 2)
+
+
+def _book_fill(conn, o: dict, parts: list, *, resting: bool, how: str) -> int:
+    """Record fills `parts` [(price_cents, contracts)] for order `o`: ledger
+    rows, order totals and status. Resting fills pay the maker fee."""
+    t = o["ticker"]
+    n = sum(k for _, k in parts)
+    if n <= 0:
+        return 0
     cost = 0.0
     fees = 0.0
     for px, k in parts:
-        fee = _fee_usd(px, k)
+        fee = _maker_fee_usd(px, k) if resting else _fee_usd(px, k)
         paper_book.record_fill(
             ticker=t, title="", side=o["side"], action=o["action"],
             contracts=k, price_cents=px, fee_usd=fee, forecast_id=None,
@@ -366,9 +389,11 @@ def _apply_fill(conn, o: dict, book: Optional[dict], *, resting: bool) -> int:
         cost += k * px / 100.0
         fees += fee
     filled = int(o["filled"]) + n
+    cost_col, fee_col = (("maker_fill_cost_usd", "maker_fees_usd") if resting
+                         else ("fill_cost_usd", "fees_usd"))
     conn.execute(
-        """UPDATE paper_orders SET filled=?, fill_cost_usd=fill_cost_usd+?,
-           fees_usd=fees_usd+?, status=?, updated_at=? WHERE order_id=?""",
+        f"""UPDATE paper_orders SET filled=?, {cost_col}={cost_col}+?,
+           {fee_col}={fee_col}+?, status=?, updated_at=? WHERE order_id=?""",
         (filled, round(cost, 4), round(fees, 4),
          "executed" if filled >= int(o["count"]) else "resting", _now(), o["order_id"]),
     )
@@ -376,9 +401,91 @@ def _apply_fill(conn, o: dict, book: Optional[dict], *, resting: bool) -> int:
     if o["action"] == "buy":
         _net(conn, t)
     logger.info("[paper] %s %s %s x%d at %s (%s)", o["action"], t, o["side"].upper(), n,
-                ", ".join(f"{k}@{px:g}c" for px, k in parts),
-                "resting fill" if resting else "on entry")
+                ", ".join(f"{k}@{px:g}c" for px, k in parts), how)
     return n
+
+
+def _epoch(s) -> Optional[float]:
+    """Seconds since the epoch for a Kalshi time or a paper_orders timestamp
+    (stored as naive UTC), or None when it can't be read."""
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
+
+
+def print_through_qty(o: dict, prints: list[dict]) -> int:
+    """Contracts that public prints TRADED THROUGH order `o`'s limit, counting
+    only prints after the order last looked (its created_at / prints_seen_ts).
+
+    Price priority means a print at a worse price than our limit, on the side
+    that trades against us, would have filled us first. A print AT the limit
+    is ignored: our place in that queue is unknowable. Kalshi prints carry
+    `taker_side` (what the taker bought) and `yes_price_dollars`.
+      buy YES at L  <- taker bought NO  at yes price < L
+      buy NO  at L  <- taker bought YES at no price  < L
+      sell YES at L <- taker bought YES at yes price > L
+      sell NO  at L <- taker bought NO  at no price  > L"""
+    if o.get("prints_seen_ts"):
+        since = _epoch(o["prints_seen_ts"])
+    else:   # the placement second itself is skipped: those prints may precede the order
+        c = _epoch(o.get("created_at"))
+        since = None if c is None else c + 1.0
+    if since is None:
+        return 0
+    return trade_through_qty(o["side"], o["action"], float(o["limit_cents"]), prints, since)
+
+
+def trade_through_qty(side: str, action: str, limit_cents: float, prints: list[dict],
+                      since: float, until: Optional[float] = None) -> int:
+    """Contracts that prints in (since, until) traded THROUGH a resting
+    `action` `side` order at `limit_cents` (rules in print_through_qty). The
+    one fill rule shared by paper resting orders and maker_backtest."""
+    L = float(limit_cents) / 100.0
+    q = 0.0
+    for x in prints:
+        t = _epoch(x.get("created_time"))
+        if t is None or t <= since or (until is not None and t >= until):
+            continue
+        try:
+            yes = float(x.get("yes_price_dollars"))
+            cnt = float(x.get("count_fp") if x.get("count_fp") is not None else x.get("count", 0))
+        except (TypeError, ValueError):
+            continue
+        px = yes if side == "yes" else 1.0 - yes
+        taker = x.get("taker_side")
+        if action == "buy" and taker != side and px < L - 1e-9:
+            q += cnt
+        elif action == "sell" and taker == side and px > L + 1e-9:
+            q += cnt
+    return int(q)
+
+
+def _apply_prints(conn, o: dict, prints: list[dict]) -> int:
+    """Fill what the tape traded through since the order last looked."""
+    remaining = int(o["count"]) - int(o["filled"])
+    stamped = [(e, str(x["created_time"])) for x in prints
+               if (e := _epoch(x.get("created_time"))) is not None]
+    newest = max(stamped)[1] if stamped else None
+    if remaining > 0:
+        if o["action"] == "sell":
+            remaining = min(remaining, _held(conn, o["ticker"], o["side"]))
+        n = min(remaining, print_through_qty(o, prints))
+    else:
+        n = 0
+    if newest and (_epoch(newest) or 0) > (_epoch(o.get("prints_seen_ts")) or 0):
+        conn.execute("UPDATE paper_orders SET prints_seen_ts=? WHERE order_id=?",
+                     (newest, o["order_id"]))
+        o["prints_seen_ts"] = newest
+    if n <= 0:
+        return 0
+    return _book_fill(conn, o, [(float(o["limit_cents"]), n)], resting=True,
+                      how="traded through on the tape")
 
 
 def _net(conn, ticker: str) -> None:
@@ -424,7 +531,24 @@ async def _match_resting(tickers: Optional[set] = None) -> int:
             with db.get_db() as conn:
                 for o in _resting(conn, t):
                     n += _apply_fill(conn, o, book, resting=True)
+        prints = await _prints(t)
+        if prints is None:
+            continue
+        async with _lock:
+            with db.get_db() as conn:
+                for o in _resting(conn, t):
+                    n += _apply_prints(conn, o, prints)
     return n
+
+
+async def _prints(ticker: str) -> Optional[list]:
+    """Recent public prints for `ticker`, or None when they could not be read."""
+    import kalshi_api
+    try:
+        return await kalshi_api.fetch_trades_for_market(ticker, limit=1000)
+    except Exception as e:
+        logger.debug("paper tape read failed for %s: %s", ticker, e)
+        return None
 
 
 def reserved_buy_usd() -> float:
