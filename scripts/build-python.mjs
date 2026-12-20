@@ -45,6 +45,7 @@ run(VENV_PY, [
   '--hidden-import', 'turbine_backtest',
   '--hidden-import', 'crypto15m_backfill',
   '--hidden-import', 'coin_optimizer',
+  '--hidden-import', 'fv_calibration',
   '--hidden-import', 'strategy_generator',
   '--hidden-import', 'script_sandbox',
   '--hidden-import', 'script_engine',

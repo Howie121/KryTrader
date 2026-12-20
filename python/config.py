@@ -179,6 +179,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
     "crypto15m_indicator_detect": True,
     "crypto15m_spot_ws": True,
+    # Multiplies the model's volatility. 1.0 = unchanged. The Edge health card's
+    # FV calibration fits a value on settled outcomes and says whether it helps
+    # on the newest data; >1 makes an overconfident model more cautious.
+    "crypto15m_vol_scale": 1.0,
     "crypto15m_arb_detect": True,
     "crypto15m_arb_min_edge_cents": 3.0,
     "crypto15m_use_rules": False,
@@ -586,6 +590,7 @@ def _validate_config(cfg: dict[str, Any]) -> dict[str, Any]:
         cfg["crypto15m_hours"] = None
     cfg["crypto15m_indicator_detect"] = bool(cfg.get("crypto15m_indicator_detect", True))
     cfg["crypto15m_spot_ws"] = bool(cfg.get("crypto15m_spot_ws", d["crypto15m_spot_ws"]))
+    cfg["crypto15m_vol_scale"] = _clampf(cfg.get("crypto15m_vol_scale"), 0.5, 3.0, d["crypto15m_vol_scale"])
     cfg["crypto15m_strict_threshold"] = bool(cfg.get("crypto15m_strict_threshold", d["crypto15m_strict_threshold"]))
     cfg["crypto15m_arb_detect"] = bool(cfg.get("crypto15m_arb_detect", True))
     cfg["crypto15m_arb_min_edge_cents"] = _clampf(cfg.get("crypto15m_arb_min_edge_cents"), 0.0, 100.0, d["crypto15m_arb_min_edge_cents"])

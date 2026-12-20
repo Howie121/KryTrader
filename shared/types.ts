@@ -146,6 +146,7 @@ export interface TraderConfig {
   perpsFarmMaxFeeBps?: number;
   crypto15mIndicatorDetect?: boolean;
   crypto15mSpotWs?: boolean;
+  crypto15mVolScale?: number;
   crypto15mArbDetect?: boolean;
   crypto15mArbMinEdgeCents?: number;
   crypto15mUseRules?: boolean;
@@ -801,8 +802,24 @@ export interface EdgeHealthRow {
   verdict: string;
 }
 
+export interface FvCalibration {
+  n: number;
+  minRows: number;
+  verdict: string;
+  model?: { brier: number; logLoss: number };
+  market?: { n: number; brier: number; logLoss: number };
+  reliability?: { bucket: string; n: number; forecast: number; observed: number }[];
+  volScale?: {
+    k: number; trainRows: number; testRows: number;
+    testLogLossRaw: number; testLogLossScaled: number; helpsOnTest: boolean;
+  };
+  byAsset?: Record<string, { n: number; brier: number }>;
+  drift?: { n: number; modelBrier: number; marketBrier: number; behindMarket: boolean };
+}
+
 export interface EdgeHealth {
   rows: EdgeHealthRow[];
+  fv?: FvCalibration | null;
   calibration: { ok: boolean; rate: number | null; n: number | null; lb: number | null };
   note: string;
 }

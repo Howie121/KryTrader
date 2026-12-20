@@ -27,6 +27,8 @@ _N = NormalDist()
 _EPS = 1e-4
 K_GRID = [round(0.5 + 0.05 * i, 2) for i in range(51)]       # 0.50 .. 3.00
 MIN_ROWS = 60
+DRIFT_ROWS = 100            # the alarm's rolling window
+DRIFT_MARGIN = 0.01         # model Brier this much worse than the market = behind
 
 
 def _clip(p: float) -> float:
@@ -99,6 +101,14 @@ def report(rows: list[dict]) -> dict:
         by_asset[r.get("asset") or "?"][1].append(int(r["won"]))
     out["byAsset"] = {a: {"n": len(v[0]), "brier": round(brier(*v), 4)} for a, v in sorted(by_asset.items())}
 
+    recent = [(float(r["model"]), float(r["market"]), int(r["won"]))
+              for r in rows[-DRIFT_ROWS:] if r.get("market") is not None]
+    if len(recent) >= DRIFT_ROWS // 2:
+        bm = brier([a for a, _, _ in recent], [y for _, _, y in recent])
+        bk = brier([b for _, b, _ in recent], [y for _, _, y in recent])
+        out["drift"] = {"n": len(recent), "modelBrier": round(bm, 4), "marketBrier": round(bk, 4),
+                        "behindMarket": bm > bk + DRIFT_MARGIN}
+
     beats = mk and out["model"]["brier"] < out["market"]["brier"]
     out["verdict"] = (
         f"Model {'beats' if beats else 'does not beat'} the market's own price on accuracy"
@@ -108,16 +118,23 @@ def report(rows: list[dict]) -> dict:
     return out
 
 
+def rows_from_conn(conn, env: Optional[str] = None) -> list[dict]:
+    """Settled 15-minute signals, oldest first (one Kalshi env when given)."""
+    sql = ("SELECT model_prob, up_prob, up_won, asset, mins_left FROM crypto15m_signals "
+           "WHERE resolved = 1 AND up_won IS NOT NULL AND model_prob IS NOT NULL")
+    args: tuple = ()
+    if env:
+        sql += " AND (kalshi_env = ? OR kalshi_env IS NULL)"
+        args = (env,)
+    cur = conn.execute(sql + " ORDER BY close_time, id", args)
+    return [{"model": m, "market": u, "won": int(w), "asset": a, "mins_left": ml}
+            for m, u, w, a, ml in cur.fetchall()]
+
+
 def load_rows(db_path: str) -> list[dict]:
-    """Settled 15-minute signals, oldest first, from the app's database."""
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        cur = con.execute(
-            "SELECT model_prob, up_prob, up_won, asset, mins_left FROM crypto15m_signals "
-            "WHERE resolved = 1 AND up_won IS NOT NULL AND model_prob IS NOT NULL "
-            "ORDER BY close_time, id")
-        return [{"model": m, "market": u, "won": int(w), "asset": a, "mins_left": ml}
-                for m, u, w, a, ml in cur.fetchall()]
+        return rows_from_conn(con)
     finally:
         con.close()
 
@@ -134,6 +151,10 @@ def _fmt(rep: dict) -> str:
                      f"log loss {v['testLogLossRaw']} -> {v['testLogLossScaled']}")
     for b in rep.get("reliability", []):
         lines.append(f"    {b['bucket']}: n={b['n']:<4} forecast {b['forecast']:.3f} observed {b['observed']:.3f}")
+    if "drift" in rep:
+        d = rep["drift"]
+        lines.append(f"  last {d['n']}: model Brier {d['modelBrier']} vs market {d['marketBrier']}"
+                     f"{'  BEHIND MARKET' if d['behindMarket'] else ''}")
     lines.append(rep["verdict"])
     return "\n".join(lines)
 

@@ -209,8 +209,16 @@ def edge_health(env: str) -> dict:
             "verdict": _verdict(w30, w90),
         })
     cal = check_model_calibration(env)
+    try:
+        import fv_calibration
+        with db.get_db() as conn:
+            fv = fv_calibration.report(fv_calibration.rows_from_conn(conn, env))
+    except Exception as e:
+        logger.debug(f"edge_health: fv calibration failed: {e}")
+        fv = None
     return {
         "rows": out,
+        "fv": fv,
         "calibration": {
             "ok": bool(cal.get("ok", True)),
             "rate": cal.get("rate"), "n": cal.get("n"), "lb": cal.get("lb"),

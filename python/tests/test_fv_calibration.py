@@ -44,3 +44,34 @@ def test_fit_recovers_an_overconfident_models_scale():
 
 def test_too_few_rows():
     assert fc.report(_overconfident(10, 1.0))["verdict"].startswith("TOO FEW")
+
+
+def test_drift_alarm_flags_a_model_behind_the_market():
+    rows = _overconfident(400, 2.5)
+    rep = fc.report(rows)
+    assert rep["drift"]["n"] == 100 and rep["drift"]["behindMarket"] is True
+    honest = [dict(r, model=r["market"]) for r in rows]
+    assert fc.report(honest)["drift"]["behindMarket"] is False
+
+
+def test_rows_from_conn_filters_env_and_unsettled():
+    import sqlite3
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE crypto15m_signals (id INTEGER PRIMARY KEY, model_prob REAL, up_prob REAL,"
+                " up_won INTEGER, asset TEXT, mins_left REAL, resolved INTEGER, close_time TEXT, kalshi_env TEXT)")
+    con.executemany("INSERT INTO crypto15m_signals (model_prob, up_prob, up_won, asset, mins_left, resolved,"
+                    " close_time, kalshi_env) VALUES (?,?,?,?,?,?,?,?)", [
+                        (0.7, 0.6, 1, "BTC", 3, 1, "2026-12-20T01:00:00Z", "production"),
+                        (0.7, 0.6, None, "BTC", 3, 0, "2026-12-20T01:15:00Z", "production"),
+                        (0.2, 0.3, 0, "ETH", 3, 1, "2026-12-20T01:00:00Z", "demo")])
+    assert len(fc.rows_from_conn(con, "production")) == 1 and len(fc.rows_from_conn(con)) == 2
+
+
+def test_vol_scale_setting_is_clamped_and_changes_the_model():
+    import config
+    assert config.merge_with_defaults({})["crypto15m_vol_scale"] == 1.0
+    assert config.merge_with_defaults({"crypto15m_vol_scale": 9})["crypto15m_vol_scale"] == 3.0
+    import crypto15m
+    sharp = crypto15m.settlement_up_prob(101.0, 100.0, 0.002, 5.0)
+    calm = crypto15m.settlement_up_prob(101.0, 100.0, 0.002 * 2, 5.0)
+    assert 0.5 < calm < sharp

@@ -137,6 +137,7 @@ export const DEFAULT_CONFIG: TraderConfig = {
   perpsFarmMaxCostBps: 4,
   crypto15mIndicatorDetect: true,
   crypto15mSpotWs: true,
+  crypto15mVolScale: 1,
   crypto15mArbDetect: true,
   crypto15mArbMinEdgeCents: 3,
   crypto15mUseRules: false,

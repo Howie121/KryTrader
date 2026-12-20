@@ -3376,7 +3376,7 @@ def _selftest() -> int:
         "config", "webhook", "kalshi_ws", "crypto15m", "crypto15m_trader",
         "crypto15m_record", "backtest", "spot_ws", "cf_ws", "indicators",
         "replay", "rules", "turbine_import", "turbine_backtest",
-        "crypto15m_backfill", "coin_optimizer", "strategy_generator",
+        "crypto15m_backfill", "coin_optimizer", "fv_calibration", "strategy_generator",
         "script_sandbox", "script_engine", "script_backtest", "script_docs",
         "statistics", "terminal", "crossvenue", "polymarket_public", "remote",
         "remote_discord", "remote_telegram", "logscrub", "kalshi_perps_api",

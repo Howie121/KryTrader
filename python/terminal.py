@@ -3356,6 +3356,33 @@ HOSTS: list[dict] = [
         "optional_off": "turn off the 15m crypto engine",
     },
     {
+        "host": "ws.kraken.com",
+        "purpose": "Kraken's public price feed, one of the four exchanges whose median is "
+                   "the 15m crypto model's spot reference.",
+        "when": "while the 15m crypto engine is running",
+        "sends": "nothing about you; it is a public market feed",
+        "required": False,
+        "optional_off": "turn off the 15m crypto engine",
+    },
+    {
+        "host": "ws.bitstamp.net",
+        "purpose": "Bitstamp's public price feed, one of the four exchanges whose median is "
+                   "the 15m crypto model's spot reference.",
+        "when": "while the 15m crypto engine is running",
+        "sends": "nothing about you; it is a public market feed",
+        "required": False,
+        "optional_off": "turn off the 15m crypto engine",
+    },
+    {
+        "host": "api.gemini.com",
+        "purpose": "Gemini's public price feed, one of the four exchanges whose median is "
+                   "the 15m crypto model's spot reference.",
+        "when": "while the 15m crypto engine is running",
+        "sends": "nothing about you; it is a public market feed",
+        "required": False,
+        "optional_off": "turn off the 15m crypto engine",
+    },
+    {
         "host": "api.coinbase.com",
         "purpose": "Coinbase REST, used as the spot fallback when the socket "
                    "is down.",

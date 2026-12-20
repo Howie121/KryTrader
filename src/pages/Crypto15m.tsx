@@ -907,8 +907,18 @@ function StrategySettings({
         <Switch
           checked={config?.crypto15mSpotWs ?? true}
           onChange={(v) => void update({ crypto15mSpotWs: v })}
-          label="Live spot feed (Coinbase)"
-          description="Real-time spot prices from Coinbase — a constituent of the CF Benchmarks index Kalshi settles against — plus a final-minute settlement-average tracker that sharpens the model. Off = slower REST price polling only."
+          label="Live spot feed (4 exchanges)"
+          description="Real-time prices from Coinbase, Kraken, Bitstamp and Gemini, constituents of the CF Benchmarks index Kalshi settles against, combined as their median, plus a final-minute settlement-average tracker that sharpens the model. Off = slower REST price polling only."
+        />
+        <NumField
+          label="Model volatility scale"
+          suffix="×"
+          value={num('crypto15mVolScale', 1)}
+          min={0.5}
+          max={3}
+          step={0.05}
+          hint="Multiplies the model's volatility. 1 = unchanged. Above 1 makes an overconfident model more cautious. Only change it when the fair-value calibration under Edge health shows the fitted scale helps on the newest windows."
+          onCommit={(v) => void update({ crypto15mVolScale: v })}
         />
       </div>
 
@@ -1224,6 +1234,78 @@ function EdgeHealthCard() {
                   </td>
                 </tr>
               ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {eh?.fv && <FvCalibrationPanel fv={eh.fv} />}
+    </div>
+  );
+}
+
+export function FvCalibrationPanel({ fv }: { fv: import('@shared/types').FvCalibration }) {
+  const behind = fv.drift?.behindMarket;
+  return (
+    <div className="mt-4 border-t border-krypt-border pt-3" data-qa="fv-calibration">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs uppercase tracking-wider text-krypt-muted">Fair-value calibration</div>
+        {fv.drift && (
+          <span
+            data-qa="fv-drift"
+            className={cls(
+              'rounded-full border px-2 py-0.5 text-[10px]',
+              behind ? 'border-krypt-loss/40 bg-krypt-loss/10 text-krypt-loss' : 'border-krypt-border text-krypt-dim',
+            )}
+          >
+            last {fv.drift.n}: {behind ? 'model BEHIND market' : 'model keeping up'}
+          </span>
+        )}
+      </div>
+      <p className="mb-2 text-[11px] leading-relaxed text-krypt-dim">
+        How often the model's probability came true on settled windows, scored against the outcome
+        (Brier: lower is better) and against the market's own price. A strategy can't beat the market
+        with a model that is less accurate than the price it trades against.
+      </p>
+      <p className="mb-2 text-xs text-white">{fv.verdict}</p>
+      {fv.model && (
+        <div className="mb-2 flex flex-wrap gap-4 font-mono text-xs">
+          <span>model <span className="text-white">{fv.model.brier.toFixed(4)}</span></span>
+          {fv.market && <span>market <span className="text-white">{fv.market.brier.toFixed(4)}</span></span>}
+          {fv.volScale && (
+            <span title="Volatility multiplier fitted on the older two-thirds of rows, judged on the newest third. Set it under 'Model volatility scale'. Fitted relative to the scale in use when the rows were logged.">
+              best vol scale <span className="text-white">×{fv.volScale.k.toFixed(2)}</span>{' '}
+              <span className={fv.volScale.helpsOnTest ? 'text-krypt-win' : 'text-krypt-dim'}>
+                ({fv.volScale.helpsOnTest ? 'helps' : 'no help'} on newest {fv.volScale.testRows})
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+      {fv.reliability && fv.reliability.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs" data-qa="fv-reliability">
+            <thead>
+              <tr className="text-left text-krypt-dim">
+                <th className="py-1 font-normal">Model said</th>
+                <th className="py-1 font-normal">Windows</th>
+                <th className="py-1 font-normal">Avg forecast</th>
+                <th className="py-1 font-normal">Came true</th>
+              </tr>
+            </thead>
+            <tbody className="font-mono">
+              {fv.reliability.map((b) => {
+                const off = Math.abs(b.observed - b.forecast);
+                return (
+                  <tr key={b.bucket} className="border-t border-krypt-border/50">
+                    <td className="py-1">{b.bucket}</td>
+                    <td className="py-1">{b.n}</td>
+                    <td className="py-1">{(b.forecast * 100).toFixed(1)}%</td>
+                    <td className={cls('py-1', off > 0.08 ? 'text-krypt-warn' : 'text-white')}>
+                      {(b.observed * 100).toFixed(1)}%
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

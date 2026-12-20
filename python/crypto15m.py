@@ -603,8 +603,11 @@ async def _asset_snapshot(entry: dict, spot: Optional[float], cfg: dict, now_epo
         if pcount == 0:
             psum, pcount = spot_ws.window_partial(asset, close_epoch)
         out["settlePrints"] = pcount
+        sig = ind.get("sigma1m")
+        if sig is not None:
+            sig = float(sig) * float(cfg.get("crypto15m_vol_scale") or 1.0)
         mp = settlement_up_prob(
-            spot, ref, ind.get("sigma1m"), mins_left,
+            spot, ref, sig, mins_left,
             partial_sum=psum, partial_count=pcount,
         )
         out["modelProb"] = round(mp, 4) if mp is not None else None

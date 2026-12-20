@@ -60,7 +60,7 @@ PROTECTED = frozenset({
     "balance_poll_interval", "position_poll_interval", "resolution_check_interval",
     "market_refresh_interval", "momentum_scan_interval", "whale_scan_interval",
     "trade_scan_interval", "crypto15m_poll_sec", "script_poll_sec",
-    "perps_ws_enabled", "crypto15m_spot_ws",
+    "perps_ws_enabled", "crypto15m_spot_ws", "crypto15m_vol_scale",
     "crypto15m_record_signals", "main_record_signals",
 })
 
